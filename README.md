@@ -43,3 +43,16 @@ python main.py
 
 In-channel commands: `/archive`, `/pause`, `/log [n]` (same exit codes as other
 git plugins).
+
+## Showing images
+
+When the Remote Control session answers with a markdown image that has a local path
+(`![caption](path/to/image.png)`) or a `sijba-attach` block, the plugin uploads that file to Core
+(`POST /api/upload`) and posts the answer into the sijba channel with the picture attached; only an id
+travels with the message, the app fetches the picture itself when it needs it. Markers inside code are
+examples and are left alone.
+
+Only png/jpg/gif/webp files inside `WORK_DIR` (symlinks resolved), up to 20 MB, at most 6 per message.
+The first message relayed from sijba into a session also tells that session how to show an image
+(`SESSION_HINT`); prompts typed on the phone are posted unchanged.
+
