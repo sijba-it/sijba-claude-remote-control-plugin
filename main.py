@@ -29,7 +29,10 @@ import websockets
 EXIT_ARCHIVED = 90
 EXIT_PAUSED = 91
 
-PLUGIN_NAME = "remote-control"
+# Renamed from "remote-control" (plugin id and channel prefix are derived from it). Projects whose channel id
+# ("remote-control:<project>") is referenced in routes or kept in history can keep the old prefix by setting
+# SIJBA_PLUGIN_NAME=remote-control in the plugin's environment.
+PLUGIN_NAME = os.environ.get("SIJBA_PLUGIN_NAME") or "claude-remote-control"
 
 SIJBA_URL = os.environ.get("SIJBA_URL", "")
 SIJBA_TOKEN = os.environ.get("SIJBA_TOKEN", "")
@@ -39,6 +42,8 @@ REGISTRY_FILE = os.environ.get("REGISTRY_FILE", "")
 CLAUDE_CMD = os.environ.get("CLAUDE_CMD", "claude")
 
 BOT_FLUSH_IDLE_SEC = 15
+# While Claude keeps working (tools, no pause) what it did so far is posted at least this often.
+BOT_MAX_BATCH_SEC = 30
 SERVER_WATCH_SEC = 30
 SESSION_SCAN_SEC = 2
 SESSION_WAIT_SEC = 45
@@ -151,6 +156,29 @@ def _pane_pid() -> int | None:
         return int(line[0])
     except ValueError:
         return None
+
+
+# Claude Code asks this once when `claude remote-control` starts on an account that has not enabled it yet, and
+# then waits for a key press - the server would sit there forever and no session would exist. Starting this
+# server is what the plugin is for, so it answers exactly this question (and nothing else on screen).
+_RC_CONSENT_RE = re.compile(r"Enable Remote Control\?\s*\(y/n\)", re.IGNORECASE)
+
+
+def _pane_text() -> str:
+    r = _tmux("capture-pane", "-p", "-t", TMUX_SESSION)
+    return (r.stdout or "") if r.returncode == 0 else ""
+
+
+def _confirm_remote_control_prompt() -> bool:
+    """If the server is waiting on the 'Enable Remote Control? (y/n)' question, answer y. True if it did."""
+    if not _RC_CONSENT_RE.search(_pane_text()):
+        return False
+    _tmux("send-keys", "-t", TMUX_SESSION, "y")
+    time.sleep(1)
+    if _RC_CONSENT_RE.search(_pane_text()):  # a line prompt that wants Enter as well
+        _tmux("send-keys", "-t", TMUX_SESSION, "Enter")
+    _log("answered the 'Enable Remote Control? (y/n)' question with y")
+    return True
 
 
 def _socket_live(path: str | None) -> bool:
@@ -276,9 +304,15 @@ class RemoteControlServer:
         raise RuntimeError("remote-control server did not start in tmux")
 
     async def watch(self) -> None:
+        ticks = 0
         while True:
-            await asyncio.sleep(SERVER_WATCH_SEC)
+            await asyncio.sleep(3)  # short: the consent question should not wait half a minute
+            ticks += 1
             try:
+                if _tmux_has_session():
+                    await asyncio.to_thread(_confirm_remote_control_prompt)
+                if ticks % max(1, SERVER_WATCH_SEC // 3):
+                    continue
                 pid = _pane_pid() if _tmux_has_session() else None
                 if pid and _pid_alive(pid):
                     self.root_pid = pid
@@ -369,6 +403,57 @@ def _assistant_text_blocks(d: dict) -> list[str]:
     return [b.get("text", "") for b in content if b.get("type") == "text" and b.get("text")]
 
 
+_QUIET_TOOLS = {"ToolSearch", "ListAgents"}  # the relay helper's own chatter, nothing the user needs to see
+
+
+def _tool_note(name: str, inp: dict, todos: dict) -> str | None:
+    """One short line for a tool call. (The transcript holds no thinking text, only that Claude thought.)"""
+    if name in _QUIET_TOOLS:
+        return None
+    if name == "TodoWrite":
+        items = inp.get("todos")
+        if isinstance(items, list):
+            todos.clear()
+            for i, it in enumerate(x for x in items if isinstance(x, dict)):
+                todos[i] = it
+            total = len(todos)
+            done = sum(1 for t in todos.values() if t.get("status") == "completed")
+            active = [str(t.get("activeForm") or t.get("content") or "") for t in todos.values()
+                      if t.get("status") == "in_progress"]
+            if active:
+                return f"todo {done}/{total} ▶ {' · '.join(active)[:140]}"
+            return f"todo {done}/{total}" + (" ✓ all done" if total and done == total else "")
+    detail = next((str(inp[k]) for k in ("description", "file_path", "path", "command", "pattern", "query", "url",
+                                         "prompt", "subject") if inp.get(k)), "")
+    detail = " ".join(detail.split())[:100]
+    return f"{name}: {detail}" if detail else name
+
+
+def _assistant_progress(d: dict, todos: dict) -> list[str]:
+    """Progress lines of an assistant message: a line per tool call, one marker if Claude was thinking."""
+    if d.get("type") != "assistant":
+        return []
+    content = (d.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return []
+    notes: list[str] = []
+    thought = has_text = False
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "tool_use":
+            note = _tool_note(str(b.get("name") or "tool"), b.get("input") or {}, todos)
+            if note:
+                notes.append(note)
+        elif b.get("type") == "thinking":
+            thought = True
+        elif b.get("type") == "text" and b.get("text"):
+            has_text = True
+    if thought and not notes and not has_text:
+        notes.append("thinking…")  # a message of nothing but thinking: at least show that it is working
+    return notes
+
+
 class SessionMirror:
     """Tails one session's jsonl from the current EOF — no history replay."""
 
@@ -381,7 +466,9 @@ class SessionMirror:
         self.path = _jsonl_path(self.session_id)
         self.offset = self.path.stat().st_size if self.path.exists() else 0
         self.pending: list[str] = []
-        self.last_text_at = 0.0
+        self.last_text_at = 0.0       # last time anything (text or progress) was added to `pending`
+        self.first_pending_at = 0.0   # when the oldest not yet posted piece arrived
+        self.todos: dict = {}
         self.turn_model: str | None = None
         self.last_served: str | None = None
         self.warnings: list[str] = []
@@ -430,12 +517,20 @@ class SessionMirror:
             return
 
         texts = _assistant_text_blocks(d)
-        if texts:
+        progress = _assistant_progress(d, self.todos)
+        if texts or progress:
             model = (d.get("message") or {}).get("model") or ""
             if model:
                 await self._note_model(model)
                 self.last_served = model
+            if not self.pending:
+                self.first_pending_at = time.monotonic()
+            # in transcript order: what Claude said and what it did, so the chat reads like the work
             self.pending.extend(texts)
+            for n in progress:
+                marker = f"\n_[{n}]_\n"
+                if not (n == "thinking…" and self.pending and self.pending[-1] == marker):  # no repeated markers
+                    self.pending.append(marker)
             self.last_text_at = time.monotonic()
 
         msg = d.get("message") or {}
@@ -452,7 +547,7 @@ class SessionMirror:
         if size < self.offset:
             self.offset = 0
         if size == self.offset:
-            if self.pending and time.monotonic() - self.last_text_at >= BOT_FLUSH_IDLE_SEC:
+            if self._flush_due():
                 await self._flush_bot()
             return
         with open(self.path, "rb") as f:
@@ -468,8 +563,15 @@ class SessionMirror:
             except json.JSONDecodeError:
                 continue
             await self._handle_line(d)
-        if self.pending and time.monotonic() - self.last_text_at >= BOT_FLUSH_IDLE_SEC:
+        if self._flush_due():
             await self._flush_bot()
+
+    def _flush_due(self) -> bool:
+        """Post when Claude paused for a while, or when what it did has been collecting for too long."""
+        if not self.pending:
+            return False
+        now = time.monotonic()
+        return now - self.last_text_at >= BOT_FLUSH_IDLE_SEC or now - self.first_pending_at >= BOT_MAX_BATCH_SEC
 
 
 # ---------------------------------------------------------------------------
@@ -610,9 +712,10 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024  # Core refuses uploads over 25 MB
 _ATTACH_BLOCK_RE = re.compile(r"```sijba-attach[ \t]*\n(.*?)\n?```[ \t]*\n?", re.DOTALL)
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+# A footnote after the user's message, not a line in front of it: in front, Claude answered it ("Noted. ...").
 SESSION_HINT = (
-    "[sijba] To show the user an image, use a markdown image with a path inside the project folder, "
-    "e.g. ![caption](path/to/image.png). Do not paste image data.\n\n"
+    "\n\n(Note from sijba, no reply needed: to show the user an image, use a markdown image with a path inside "
+    "the project folder, e.g. ![caption](path/to/image.png). Do not paste image data.)"
 )
 
 
@@ -942,13 +1045,21 @@ class PluginClient:
                     name = alt_name
                     self._hinted_sessions.add(name)
                     break
-        reply = f"→ sent to {name}" if ok else f"Relay failed: {detail} (live: {', '.join(live_names)})"
+        if ok:
+            # In the app/web the answer shows up in this thread by itself (the mirror posts it), and the user's own
+            # message is already there, so "sent to ..." is only noise: acknowledge silently (an empty reply just
+            # closes the request). Other transports (Telegram, ...) get no mirror and keep the acknowledgement;
+            # with several live sessions it also tells which one got the message.
+            quiet = payload.get("source") in ("web", "app") and len(owned) <= 1
+            reply = "" if quiet else f"→ sent to {name}"
+        else:
+            reply = f"Relay failed: {detail} (live: {', '.join(live_names)})"
         self._completed_replies[envelope_id] = reply
         await self._reply(channel_id, envelope_id, reply)
 
     def _with_hint(self, session_name: str, text: str) -> str:
         """The first message relayed into a session also tells it how to show an image."""
-        return text if session_name in self._hinted_sessions else SESSION_HINT + text
+        return text if session_name in self._hinted_sessions else text + SESSION_HINT
 
     async def _sync_mirrors(self) -> None:
         owned = _owned_sessions(self.server.root_pid)
