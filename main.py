@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Claude Remote Control plugin for sijba — keeps a `claude remote-control`
-server alive, mirrors phone/chat prompts and answers into the sijba channel via
-`post`, and relays sijba messages into the active RC session with a small
-haiku helper (SendMessage only).
+"""Claude Remote Control plugin for sijba — keeps ONE interactive `claude --remote-control`
+session alive in tmux, mirrors prompts and answers (phone, terminal, sijba) into the sijba
+channel via `post`, and types sijba messages into that same session with tmux
+(paste-buffer + Enter), so approvals and questions work from the Claude app and from sijba alike.
 
 Plugin contract: sijba-agent-controller/README.md (env vars, /archive, /pause).
 """
@@ -48,7 +48,6 @@ SERVER_WATCH_SEC = 30
 SESSION_SCAN_SEC = 2
 SESSION_WAIT_SEC = 45
 MAX_CHARS_TO_UI = 8000
-REMOTE_CONTROL_CAPACITY = max(1, int(os.environ.get("REMOTE_CONTROL_CAPACITY", "1")))
 CONFIG_PATH = WORK_DIR / ".sijba-remote-control.json"
 
 FALLBACK_SUBTYPES = ("model_fallback", "model_refusal_fallback", "model_consent_fallback")
@@ -181,19 +180,51 @@ def _confirm_remote_control_prompt() -> bool:
     return True
 
 
-def _socket_live(path: str | None) -> bool:
-    if not path:
-        return False
-    return Path(path).exists()
+# Claude Code asks once per folder whether the user trusts it, and waits. The folder was registered for this project
+# by its owner (agent-controller registry / install.sh), which is that decision, so the plugin answers it - but only
+# for WORK_DIR itself, never for another path. Two forms:
+#   `claude remote-control` (old server mode):  "Trust /path? [y/N]"                         -> y + Enter
+#   interactive `claude --remote-control`:     "Accessing workspace: /path ... one you trust?"
+#                                                "❯ No, exit" preselected, "Yes, I trust this folder" below
+#                                                -> Down, check that Yes is selected, Enter
+_TRUST_LINE_RE = re.compile(r"^\s*Trust (.+?)\? \[y/N\]", re.MULTILINE)
+_TRUST_DIALOG_RE = re.compile(r"Accessing workspace:(.*?)Quick safety check", re.IGNORECASE | re.DOTALL)
+_TRUST_YES_RE = re.compile(r"Yes, I trust this folder")
+_TRUST_YES_SELECTED_RE = re.compile(r"❯\s*Yes, I trust this folder")
 
 
-def _session_live(meta: dict, root_pid: int | None) -> bool:
-    pid = meta.get("pid")
-    if not isinstance(pid, int) or not _pid_alive(pid):
+def _is_work_dir(raw: str) -> bool:
+    flat = re.sub(r"\s+", "", raw)  # tmux wraps long paths
+    return flat in {str(WORK_DIR), str(WORK_DIR.resolve())}
+
+
+def _confirm_trust_prompt() -> bool:
+    """If Claude Code waits on the folder-trust question for WORK_DIR, answer yes. True if it did."""
+    text = _pane_text()
+    m = _TRUST_LINE_RE.search(text)
+    if m:
+        if not _is_work_dir(m.group(1)):
+            _log(f"trust question for an unexpected folder {m.group(1)!r} - not answering")
+            return False
+        _tmux("send-keys", "-t", TMUX_SESSION, "y", "Enter")
+        _log(f"answered the trust question for {WORK_DIR} with y")
+        return True
+    m = _TRUST_DIALOG_RE.search(text)
+    if not m or not _TRUST_YES_RE.search(text):
         return False
-    if root_pid and not _is_descendant(pid, root_pid):
+    if not _is_work_dir(m.group(1)):
+        _log(f"trust dialog for an unexpected folder {m.group(1).strip()!r} - not answering")
         return False
-    return _socket_live(meta.get("messagingSocketPath"))
+    for _ in range(3):  # move the selection onto "Yes" (default is "No, exit"), never press Enter elsewhere
+        if _TRUST_YES_SELECTED_RE.search(text):
+            _tmux("send-keys", "-t", TMUX_SESSION, "Enter")
+            _log(f"accepted the trust dialog for {WORK_DIR}")
+            return True
+        _tmux("send-keys", "-t", TMUX_SESSION, "Down")
+        time.sleep(0.5)
+        text = _pane_text()
+    _log("trust dialog: could not select 'Yes, I trust this folder' - leaving it")
+    return False
 
 
 def _load_rc_config() -> dict:
@@ -213,54 +244,28 @@ def _session_display(meta: dict) -> str:
     return str(meta.get("name") or meta["sessionId"][:8])
 
 
-def _pick_session(
-    sessions: list[dict],
-    *,
-    explicit: str | None = None,
-    preferred: str | None = None,
-) -> dict | None:
-    """Choose a live RC session. explicit = user @name / name: prefix."""
-    if not sessions:
-        return None
-    if explicit:
-        want = explicit.lower()
-        for s in sessions:
-            if _session_display(s).lower() == want:
-                return s
-        return None
-    if preferred:
-        want = preferred.lower()
-        for s in sessions:
-            if _session_display(s).lower() == want:
-                return s
-    if len(sessions) == 1:
-        return sessions[0]
-
-    def _rank(s: dict) -> tuple[int, float]:
-        busy = 1 if s.get("status") == "busy" else 0
-        return (busy, float(s.get("updatedAt") or 0))
-
-    return max(sessions, key=_rank)
-
-
-def _parse_session_prefix(text: str, live_names: list[str]) -> tuple[str | None, str]:
-    """If the message starts with @session or 'session: …', peel it off."""
-    text = text.strip()
-    if text.startswith("@"):
-        head, _, rest = text[1:].partition(" ")
-        if head and (not live_names or head.lower() in {n.lower() for n in live_names}):
-            return head, rest.strip()
-    for name in sorted(live_names, key=len, reverse=True):
-        for sep in (": ", ":"):
-            prefix = f"{name}{sep}"
-            if text.lower().startswith(prefix.lower()):
-                return name, text[len(prefix):].strip()
-    return None, text
-
-
 # ---------------------------------------------------------------------------
 # Remote-control server (tmux + claude remote-control)
 # ---------------------------------------------------------------------------
+
+def _is_legacy_server(root_pid: int) -> bool:
+    """True if the pane runs the old `claude remote-control` server (a subcommand, not the --remote-control flag)."""
+    try:
+        out = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,args="], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    rows = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            rows[int(parts[0])] = (int(parts[1]), parts[2])
+    for pid, (_, args) in rows.items():
+        if _is_descendant(pid, root_pid):
+            argv = args.split()
+            if len(argv) >= 2 and os.path.basename(argv[0]) == "claude" and argv[1] == "remote-control":
+                return True
+    return False
+
 
 class RemoteControlServer:
     def __init__(self) -> None:
@@ -270,23 +275,30 @@ class RemoteControlServer:
     async def ensure(self) -> None:
         pid = _pane_pid() if _tmux_has_session() else None
         if pid and _pid_alive(pid):
-            self.root_pid = pid
-            return
+            if await asyncio.to_thread(_is_legacy_server, pid):
+                # left over from the old server mode: it holds no interactive session, replace it
+                _log("tmux session runs the old `claude remote-control` server - replacing it with an interactive session")
+                _tmux("kill-session", "-t", TMUX_SESSION)
+                await asyncio.sleep(1)
+            else:
+                self.root_pid = pid
+                return
         await self._spawn()
 
     async def _spawn(self) -> None:
-        argv = [
-            CLAUDE_CMD, "remote-control", "--name", PROJECT_NAME,
-            "--permission-mode", "auto",
-            "--capacity", str(REMOTE_CONTROL_CAPACITY),
-            "--spawn=same-dir",
-        ]
+        argv = [CLAUDE_CMD, "--remote-control", PROJECT_NAME, "--name", PROJECT_NAME, "--permission-mode", "auto"]
         inner = " ".join(shlex.quote(a) for a in argv)
+        last = _load_rc_config().get("session_id")
+        if last and _jsonl_path(str(last)).exists():
+            # a restart (crash, reboot) continues the same conversation; a fresh one only if there is none
+            resumed = " ".join(shlex.quote(a) for a in [*argv, "--resume", str(last)])
+            inner = f"{resumed} || {inner}"
+        inner = f"sh -c {shlex.quote(inner)}"
         tmux_cmd = (
             f"tmux new-session -A -s {shlex.quote(TMUX_SESSION)} "
             f"-c {shlex.quote(str(WORK_DIR))} {inner}"
         )
-        env = dict(os.environ)
+        env = _agent_env()  # the agent session itself must not see the sijba token
         env.setdefault("TERM", "xterm-256color")
         self._wrap_proc = await asyncio.create_subprocess_exec(
             "script", "-qc", tmux_cmd, "/dev/null",
@@ -310,6 +322,7 @@ class RemoteControlServer:
             ticks += 1
             try:
                 if _tmux_has_session():
+                    await asyncio.to_thread(_confirm_trust_prompt)
                     await asyncio.to_thread(_confirm_remote_control_prompt)
                 if ticks % max(1, SERVER_WATCH_SEC // 3):
                     continue
@@ -347,7 +360,7 @@ def _owned_sessions(root_pid: int | None) -> list[dict]:
                 continue
         except OSError:
             continue
-        if not _session_live(meta, root_pid):
+        if meta.get("kind") not in (None, "interactive"):
             continue
         out.append(meta)
     return out
@@ -403,7 +416,7 @@ def _assistant_text_blocks(d: dict) -> list[str]:
     return [b.get("text", "") for b in content if b.get("type") == "text" and b.get("text")]
 
 
-_QUIET_TOOLS = {"ToolSearch", "ListAgents"}  # the relay helper's own chatter, nothing the user needs to see
+_QUIET_TOOLS = {"ToolSearch"}  # housekeeping, nothing the user needs to see
 
 
 def _tool_note(name: str, inp: dict, todos: dict) -> str | None:
@@ -450,7 +463,7 @@ def _assistant_progress(d: dict, todos: dict) -> list[str]:
         elif b.get("type") == "text" and b.get("text"):
             has_text = True
     if thought and not notes and not has_text:
-        notes.append("thinking…")  # a message of nothing but thinking: at least show that it is working
+        notes.append("thinking…")  # the transcript holds no thinking text, only that Claude thought
     return notes
 
 
@@ -465,7 +478,9 @@ class SessionMirror:
         self.multi = multi
         self.path = _jsonl_path(self.session_id)
         self.offset = self.path.stat().st_size if self.path.exists() else 0
-        self.pending: list[str] = []
+        self.pending: list[str] = []          # text blocks waiting to be posted as a stored message
+        self.bubble = ""                       # id of the live progress bubble the next final post replaces
+        self.bubble_lines: list[str] = []
         self.last_text_at = 0.0       # last time anything (text or progress) was added to `pending`
         self.first_pending_at = 0.0   # when the oldest not yet posted piece arrived
         self.todos: dict = {}
@@ -480,7 +495,22 @@ class SessionMirror:
 
     async def _post_user(self, text: str) -> None:
         await self._flush_bot()
+        self.bubble, self.bubble_lines = "", []
+        if _was_relayed(text):
+            return
         await self.client.post("user", self._fmt(f"📱 {text}"), source="phone")
+
+    async def _progress(self, note: str) -> None:
+        """A live line ("thinking…", a tool call): shown while Claude works, never stored, replaced by the next
+        stored message of this turn."""
+        if self.bubble_lines and self.bubble_lines[-1] == note:  # no repeated markers
+            return
+        if not self.bubble:
+            self.bubble = f"rc-{self.session_id[:8]}-{int(time.time() * 1000)}"
+        text = f"_[{note}]_"
+        await self.client.post("bot", ("\n" if self.bubble_lines else "") + text, source="claude",
+                               ephemeral=True, parent_id=self.bubble)
+        self.bubble_lines.append(note)
 
     async def _flush_bot(self, extra: str = "") -> None:
         if not self.pending and not extra and not self.warnings:
@@ -494,7 +524,9 @@ class SessionMirror:
             body = f"{body}\n\n{extra}".strip() if body else extra
         if not body:
             return
-        await self.client.post("bot", self._fmt(_truncate(body)), source="claude")
+        parent = self.bubble or None  # the stored message replaces the live progress bubble
+        self.bubble, self.bubble_lines = "", []
+        await self.client.post("bot", self._fmt(_truncate(body)), source="claude", parent_id=parent)
 
     async def _note_model(self, model: str) -> None:
         if self.turn_model and model and _base_model(model) != _base_model(self.turn_model):
@@ -523,15 +555,14 @@ class SessionMirror:
             if model:
                 await self._note_model(model)
                 self.last_served = model
-            if not self.pending:
+            if texts and not self.pending:
                 self.first_pending_at = time.monotonic()
-            # in transcript order: what Claude said and what it did, so the chat reads like the work
+            # what Claude said is stored; what it does is shown live and replaced by the next stored message
             self.pending.extend(texts)
             for n in progress:
-                marker = f"\n_[{n}]_\n"
-                if not (n == "thinking…" and self.pending and self.pending[-1] == marker):  # no repeated markers
-                    self.pending.append(marker)
-            self.last_text_at = time.monotonic()
+                await self._progress(n)
+            if texts:
+                self.last_text_at = time.monotonic()
 
         msg = d.get("message") or {}
         if d.get("type") == "assistant" and msg.get("stop_reason") == "end_turn":
@@ -539,6 +570,7 @@ class SessionMirror:
             if self.turn_model and self.last_served and _base_model(self.turn_model) != _base_model(self.last_served):
                 note = f"⚠️ answered by {self.last_served} (started as {self.turn_model})"
             await self._flush_bot(note)
+            self.bubble, self.bubble_lines = "", []
 
     async def poll(self) -> None:
         if not self.path.exists():
@@ -575,50 +607,46 @@ class SessionMirror:
 
 
 # ---------------------------------------------------------------------------
-# Relay sijba → active RC session (haiku SendMessage helper)
+# Relay sijba → the RC session (typed into its tmux pane)
 # ---------------------------------------------------------------------------
 
-def _relay_prompt(session_name: str, text: str, *, candidates: list[str]) -> str:
-    listed = ", ".join(repr(n) for n in candidates) if candidates else "(none)"
-    return (
-        "Relay a message with SendMessage only (use ToolSearch to find ListAgents/SendMessage if needed). "
-        "STEP 1: List live Remote Control agents (ListAgents or equivalent). "
-        f"STEP 2: Send ONLY if {session_name!r} appears in that list. "
-        f"If it is missing, reply with one line: RELAY_FAIL: target not in ListAgents ({listed}). "
-        "Do not message stale session names. "
-        f"The message body for SendMessage must be exactly:\n\nRobert via sijba: {text}\n\n"
-        "No shell, no other tools."
-    )
+def _norm(text: str) -> str:
+    return " ".join(text.split())
 
 
-async def relay_to_session(session_name: str, text: str, *, candidates: list[str]) -> tuple[bool, str]:
-    prompt = _relay_prompt(session_name, text, candidates=candidates)
-    cmd = [
-        CLAUDE_CMD, "-p", "--model", "haiku", "--permission-mode", "dontAsk",
-        "--allowedTools", "SendMessage", "ToolSearch", "ListAgents",
-        "--output-format", "json", prompt,
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        cwd=str(WORK_DIR), env=_agent_env(),
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return False, "relay helper timed out"
-    err = stderr.decode(errors="replace").strip()
-    if proc.returncode != 0:
-        return False, err or f"exit {proc.returncode}"
-    if err:
-        _log(f"relay stderr: {err[:200]}")
-    out = stdout.decode(errors="replace")
-    if "RELAY_FAIL" in out or "not in ListAgents" in out:
-        return False, "target not listed by ListAgents"
-    if proc.returncode == 0 and "SendMessage" not in out and "RELAY_FAIL" not in out:
-        # No tool trace — treat as success only if nothing obviously failed
-        pass
+# What we typed into the session ourselves: the transcript shows it as a human prompt, but the user's message is
+# already in the sijba thread, so the mirror must not post it a second time.
+_RELAYED: collections.deque[tuple[float, str]] = collections.deque(maxlen=50)
+
+
+def _was_relayed(text: str) -> bool:
+    now = time.time()
+    want = _norm(text)
+    for ts, sent in list(_RELAYED):
+        if now - ts < 6 * 3600 and sent == want:
+            _RELAYED.remove((ts, sent))
+            return True
+    return False
+
+
+async def relay_to_session(text: str) -> tuple[bool, str]:
+    """Type `text` into the Remote Control session's tmux pane, exactly as if the user had typed it (paste as one
+    block, then Enter). While the session is busy Claude Code queues the prompt."""
+    if not _tmux_has_session():
+        return False, f"tmux session {TMUX_SESSION!r} is gone"
+    buf = f"sijba-{PROJECT_NAME}"
+    r = await asyncio.to_thread(
+        lambda: subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=text, capture_output=True, text=True))
+    if r.returncode != 0:
+        return False, (r.stderr or "tmux load-buffer failed").strip()
+    r = await asyncio.to_thread(_tmux, "paste-buffer", "-p", "-d", "-b", buf, "-t", TMUX_SESSION)
+    if r.returncode != 0:
+        return False, (r.stderr or "tmux paste-buffer failed").strip()
+    await asyncio.sleep(0.4)  # let the pasted block land before Enter
+    r = await asyncio.to_thread(_tmux, "send-keys", "-t", TMUX_SESSION, "Enter")
+    if r.returncode != 0:
+        return False, (r.stderr or "tmux send-keys failed").strip()
+    _RELAYED.append((time.time(), _norm(text)))
     return True, "ok"
 
 
@@ -804,7 +832,8 @@ class PluginClient:
         self.mirrors: dict[str, SessionMirror] = {}
         self._hinted_sessions: set[str] = set()  # sessions already told how to show an image
 
-    async def post(self, role: str, text: str, source: str = "plugin") -> None:
+    async def post(self, role: str, text: str, source: str = "plugin", *, parent_id: str | None = None,
+                   ephemeral: bool = False) -> None:
         if not self.ws:
             return
         images: list[dict] = []
@@ -817,6 +846,8 @@ class PluginClient:
             await self.ws.send(json.dumps({
                 "type": "post", "channel": CHANNEL_ID, "role": role,
                 "text": text, "source": source,
+                **({"parent_id": parent_id} if parent_id else {}),
+                **({"ephemeral": True} if ephemeral else {}),
                 **({"attachments": images} if images else {}),
             }))
         except Exception as exc:
@@ -905,31 +936,9 @@ class PluginClient:
             await self.server.ensure()
             owned = _owned_sessions(self.server.root_pid)
             if not owned:
-                reply = (
-                    f"No live Remote Control session for '{PROJECT_NAME}' yet — "
-                    f"open it on your phone, or wait ~{SESSION_WAIT_SEC}s after server start."
-                )
+                reply = f"No live Remote Control session for '{PROJECT_NAME}' yet (tmux {TMUX_SESSION!r})."
             else:
-                lines = [
-                    f"- {_session_display(s)} ({s.get('status', '?')})"
-                    for s in owned
-                ]
-                reply = "Live sessions:\n" + "\n".join(lines)
-                if len(owned) > 1:
-                    reply += "\n\nSend with @<name> … or <name>: …"
-            self._completed_replies[envelope_id] = reply
-            await self._reply(channel_id, envelope_id, reply)
-            return True
-
-        if cmd == "session":
-            name = rest.strip()
-            if not name:
-                reply = f"Default session is {_load_rc_config().get('default_session') or '(auto)'}. Usage: /session <name>"
-            else:
-                cfg = _load_rc_config()
-                cfg["default_session"] = name
-                _save_rc_config(cfg)
-                reply = f"Default RC session set to {name!r} (if it is live)."
+                reply = "Live session:\n" + "\n".join(f"- {_session_display(s)} ({s.get('status', '?')})" for s in owned)
             self._completed_replies[envelope_id] = reply
             await self._reply(channel_id, envelope_id, reply)
             return True
@@ -947,8 +956,7 @@ class PluginClient:
             return True
         if cmd:
             reply = (
-                "Commands: /archive, /pause, /log [n], /sessions, /session <name>. "
-                "With capacity>1: @<session> … or <session>: …"
+                "Commands: /archive, /pause, /log [n], /sessions."
             )
             self._completed_replies[envelope_id] = reply
             await self._reply(channel_id, envelope_id, reply)
@@ -999,61 +1007,28 @@ class PluginClient:
             return
 
         await self.server.ensure()
-        owned = await _wait_for_live_session(self.server) if not _owned_sessions(self.server.root_pid) else _owned_sessions(self.server.root_pid)
+        owned = _owned_sessions(self.server.root_pid) or await _wait_for_live_session(self.server)
         if not owned:
             reply = (
                 f"No live Remote Control session for '{PROJECT_NAME}' yet. "
-                f"The server is running in tmux {TMUX_SESSION!r} and should pre-create one; "
-                f"otherwise open Remote Control → {PROJECT_NAME} on your phone."
+                f"The interactive session runs in tmux {TMUX_SESSION!r}; check it with `tmux attach -t {TMUX_SESSION}`."
             )
             self._completed_replies[envelope_id] = reply
             await self._reply(channel_id, envelope_id, reply)
             return
 
-        live_names = [_session_display(s) for s in owned]
-        explicit, relay_text = _parse_session_prefix(relay_text, live_names)
-        cfg = _load_rc_config()
-        target = _pick_session(
-            owned,
-            explicit=explicit,
-            preferred=cfg.get("default_session"),
-        )
-        if explicit and not target:
-            reply = f"Unknown session {explicit!r}. Live: {', '.join(live_names)} (/sessions)"
-            self._completed_replies[envelope_id] = reply
-            await self._reply(channel_id, envelope_id, reply)
-            return
-        if len(owned) > 1 and not explicit and not cfg.get("default_session"):
-            reply = f"Which session? Live: {', '.join(live_names)} — use @name … or /session <name>"
-            self._completed_replies[envelope_id] = reply
-            await self._reply(channel_id, envelope_id, reply)
-            return
-        if not target:
-            target = owned[0]
-
+        target = owned[0]
         name = _session_display(target)
-        ok, detail = await relay_to_session(name, self._with_hint(name, relay_text), candidates=live_names)
+        ok, detail = await relay_to_session(self._with_hint(name, relay_text))
         if ok:
             self._hinted_sessions.add(name)
-        if not ok and len(owned) > 1:
-            for alt in owned:
-                alt_name = _session_display(alt)
-                if alt_name == name:
-                    continue
-                ok, detail = await relay_to_session(alt_name, self._with_hint(alt_name, relay_text), candidates=live_names)
-                if ok:
-                    name = alt_name
-                    self._hinted_sessions.add(name)
-                    break
-        if ok:
             # In the app/web the answer shows up in this thread by itself (the mirror posts it), and the user's own
             # message is already there, so "sent to ..." is only noise: acknowledge silently (an empty reply just
-            # closes the request). Other transports (Telegram, ...) get no mirror and keep the acknowledgement;
-            # with several live sessions it also tells which one got the message.
-            quiet = payload.get("source") in ("web", "app") and len(owned) <= 1
+            # closes the request). Other transports (Telegram, ...) get no mirror and keep the acknowledgement.
+            quiet = payload.get("source") in ("web", "app")
             reply = "" if quiet else f"→ sent to {name}"
         else:
-            reply = f"Relay failed: {detail} (live: {', '.join(live_names)})"
+            reply = f"Relay failed: {detail}"
         self._completed_replies[envelope_id] = reply
         await self._reply(channel_id, envelope_id, reply)
 
@@ -1065,6 +1040,12 @@ class PluginClient:
         owned = _owned_sessions(self.server.root_pid)
         multi = len(owned) > 1
         live = {s["sessionId"] for s in owned}
+        if owned:
+            newest = max(owned, key=lambda m: float(m.get("updatedAt") or 0))["sessionId"]
+            cfg = _load_rc_config()
+            if cfg.get("session_id") != newest:
+                cfg["session_id"] = newest
+                _save_rc_config(cfg)
         for sid in list(self.mirrors):
             if sid not in live:
                 del self.mirrors[sid]
