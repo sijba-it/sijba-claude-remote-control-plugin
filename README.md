@@ -83,7 +83,11 @@ by hand therefore does not last while the plugin runs.
 }
 ```
 
-In-channel commands: `/archive`, `/pause`, `/log [n]`, `/sessions` (same exit codes as other git plugins).
+In-channel commands: `/archive`, `/pause`, `/log [n]`, `/sessions`, `/login` (same exit codes as other git plugins).
+
+## Login
+
+If Claude is not logged in (`claude auth status`), the next channel message or `/login` starts `claude auth login --claudeai`. The plugin sends the OAuth link into the channel; you sign in, then paste the code back as a message. After a successful login the tmux session is restarted so Remote Control picks up the new credentials. Only one login runs on the machine at a time.
 
 ## First start in a new folder: the trust question
 
