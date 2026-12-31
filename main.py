@@ -889,9 +889,11 @@ class SessionMirror:
             return f"[{self.display_name}] {text}"
         return text
 
-    async def _post_user(self, text: str) -> None:
-        await self._flush_bot()
-        self.bubble, self.bubble_lines = "", []
+    async def _post_user(self, text: str, queued: bool) -> None:
+        # A bubble stays on screen until a stored message with its id replaces it, so it is never just forgotten.
+        # A queued prompt does not end the turn: its answer still replaces the bubble. Any other prompt that finds a
+        # bubble comes after a turn that ended without an answer.
+        await self._flush_bot("" if queued or not self.bubble or self.pending else "_(stopped)_")
         if _was_relayed(text):
             return
         await self.client.post("user", self._fmt(f"📱 {text}"), source="phone")
@@ -940,7 +942,7 @@ class SessionMirror:
             return
         user = _user_text_from_event(d)
         if user:
-            await self._post_user(user)
+            await self._post_user(user, queued=d.get("type") == "attachment")
             self.turn_model = None
             return
 
@@ -978,8 +980,8 @@ class SessionMirror:
             note = ""
             if self.turn_model and self.last_served and _base_model(self.turn_model) != _base_model(self.last_served):
                 note = f"⚠️ answered by {self.last_served} (started as {self.turn_model})"
+            # "thinking" and the answer are separate lines, both marked end_turn: without text yet the bubble stays
             await self._flush_bot(note)
-            self.bubble, self.bubble_lines = "", []
 
     async def _ask(self, asked: tuple[str, list[dict]]) -> None:
         if asked[0] in self.asked_ids:
