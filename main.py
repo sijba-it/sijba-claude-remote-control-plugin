@@ -13,7 +13,9 @@ import collections
 import fcntl
 import json
 import os
+import pty
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -46,6 +48,12 @@ BOT_FLUSH_IDLE_SEC = 15
 BOT_MAX_BATCH_SEC = 30
 SERVER_WATCH_SEC = 30
 SESSION_SCAN_SEC = 2
+# Remote Control watchdog: how long a session may be without a connection before the plugin turns it on, the
+# (doubling) pause between attempts, and after how many failed attempts the channel is told.
+RC_GRACE_SEC = 20
+RC_RETRY_SEC = 60
+RC_RETRY_MAX_SEC = 900
+RC_WARN_AFTER = 3
 SESSION_WAIT_SEC = 45
 MAX_CHARS_TO_UI = 8000
 CONFIG_PATH = WORK_DIR / ".sijba-remote-control.json"
@@ -75,6 +83,148 @@ def _log(msg: str) -> None:
     line = f"{ts} [{PROJECT_NAME}] {msg}"
     _LOG_BUFFER.append(line)
     print(line, flush=True)
+
+
+LOGIN_TIMEOUT_SEC = 900
+LOGIN_LOCK_PATH = Path.home() / ".claude" / ".sijba-login.lock"
+_LOGIN_URL_RE = re.compile(r"https://(?:claude\.ai|console\.anthropic\.com)/\S+")
+
+
+def _strip_ansi(text: str) -> str:
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    return re.sub(r"\x1b].*?(?:\x07|\x1b\\)", "", text)
+
+
+def _extract_login_url(text: str) -> str | None:
+    """OAuth URL from `claude auth login` — may wrap across lines in a narrow pane."""
+    compact = re.sub(r"\n(?=\S)", "", _strip_ansi(text))
+    m = _LOGIN_URL_RE.search(compact) or _LOGIN_URL_RE.search(_strip_ansi(text))
+    return m.group(0).rstrip(").,]") if m else None
+
+
+def claude_logged_in() -> bool:
+    try:
+        r = subprocess.run(
+            [CLAUDE_CMD, "auth", "status"],
+            capture_output=True, text=True, timeout=20, env=_agent_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    raw = (r.stdout or "").strip()
+    try:
+        return bool(json.loads(raw).get("loggedIn"))
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        return "logged in" in raw.lower() and "not logged in" not in raw.lower()
+
+
+class ClaudeLoginSession:
+    """One `claude auth login` on a pty: print the URL, later paste the code."""
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.master_fd: int | None = None
+        self.lock_fd: int | None = None
+        self.url: str | None = None
+        self.buf = ""
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if self.master_fd is not None:
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
+        self.proc = None
+        self.master_fd = None
+        self.url = None
+        self.buf = ""
+        if self.lock_fd is not None:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+                os.close(self.lock_fd)
+            except OSError:
+                pass
+            self.lock_fd = None
+
+    def _read_some(self, timeout: float) -> str:
+        if self.master_fd is None:
+            return ""
+        ready, _, _ = select.select([self.master_fd], [], [], timeout)
+        if not ready:
+            return ""
+        try:
+            chunk = os.read(self.master_fd, 4096)
+        except OSError:
+            return ""
+        text = chunk.decode(errors="replace")
+        self.buf += text
+        return text
+
+    def start(self) -> tuple[str, str | None]:
+        """Returns (status, url_or_error). status: ready | busy | error."""
+        if self.alive() and self.url:
+            return "ready", self.url
+        self.close()
+        LOGIN_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(LOGIN_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return "busy", None
+        self.lock_fd = fd
+        master, slave = pty.openpty()
+        try:
+            self.proc = subprocess.Popen(
+                [CLAUDE_CMD, "auth", "login", "--claudeai"],
+                stdin=slave, stdout=slave, stderr=slave,
+                env=_agent_env(), start_new_session=True, close_fds=True,
+            )
+        except OSError as exc:
+            os.close(master)
+            os.close(slave)
+            self.close()
+            return "error", str(exc)
+        os.close(slave)
+        self.master_fd = master
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            self._read_some(0.4)
+            url = _extract_login_url(self.buf)
+            if url:
+                self.url = url
+                _log("login: got OAuth URL")
+                return "ready", url
+            if self.proc.poll() is not None:
+                break
+        err = _strip_ansi(self.buf).strip() or "claude auth login printed no URL"
+        self.close()
+        return "error", err[:500]
+
+    def submit_code(self, code: str) -> tuple[bool, str]:
+        if not self.alive() or self.master_fd is None:
+            return False, "login process is gone — send /login again"
+        os.write(self.master_fd, (code.strip() + "\n").encode())
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            self._read_some(0.4)
+            if self.proc is not None and self.proc.poll() is not None:
+                break
+        ok = claude_logged_in()
+        detail = _strip_ansi(self.buf).strip()[-400:]
+        self.close()
+        return ok, detail
 
 
 def _truncate(text: str, limit: int = MAX_CHARS_TO_UI) -> str:
@@ -188,7 +338,9 @@ def _confirm_remote_control_prompt() -> bool:
 #                                                "❯ No, exit" preselected, "Yes, I trust this folder" below
 #                                                -> Down, check that Yes is selected, Enter
 _TRUST_LINE_RE = re.compile(r"^\s*Trust (.+?)\? \[y/N\]", re.MULTILINE)
-_TRUST_DIALOG_RE = re.compile(r"Accessing workspace:(.*?)Quick safety check", re.IGNORECASE | re.DOTALL)
+_TRUST_DIALOG_RE = re.compile(  # second wording: Claude Code 2.1.358
+    r"(?:Accessing workspace:(?=.*?Quick safety check)|Trust this folder\?(?=.*?Files here can run code))"
+    r"(.*?)(?:Quick safety check|Files here can run code)", re.IGNORECASE | re.DOTALL)
 _TRUST_YES_RE = re.compile(r"Yes, I trust this folder")
 _TRUST_YES_SELECTED_RE = re.compile(r"❯\s*Yes, I trust this folder")
 
@@ -225,6 +377,113 @@ def _confirm_trust_prompt() -> bool:
         text = _pane_text()
     _log("trust dialog: could not select 'Yes, I trust this folder' - leaving it")
     return False
+
+
+# `--remote-control` only connects while Claude Code starts. If that fails (not logged in, no network) the session runs
+# on without Remote Control and never tries again. Claude Code writes `bridgeSessionId` into its session file while
+# the connection exists, so a missing one is noticed there and fixed by typing /remote-control into the session.
+RC_COMMAND = "/remote-control"
+_SGR_DIM_RE = re.compile(r"\x1b\[(?:\d+;)*2m.*?(?=\x1b\[|$)")  # placeholder / suggested prompt, not typed text
+
+
+def _rc_connected(meta: dict) -> bool:
+    return bool(meta.get("bridgeSessionId"))
+
+
+def _prompt_input(pane: str) -> str | None:
+    """Text in Claude Code's input box ("" = empty), from `capture-pane -e`. None if no input box is on screen
+    (a dialog or menu is open, or the input has several lines)."""
+    raw = pane.splitlines()
+    plain = [_strip_ansi(ln).replace("\xa0", " ").strip() for ln in raw]
+    for i in range(len(raw) - 2, 0, -1):
+        if plain[i].startswith("❯") and plain[i - 1].startswith("──") and plain[i + 1].startswith("──"):
+            typed = _strip_ansi(_SGR_DIM_RE.sub("", raw[i])).replace("\xa0", " ").strip()
+            return typed.removeprefix("❯").strip()
+    return None
+
+
+def _read_prompt_input() -> str | None:
+    if _tmux("display-message", "-p", "-t", TMUX_SESSION, "#{pane_in_mode}").stdout.strip() != "0":
+        return None  # somebody is scrolling: keys would go to tmux's copy mode
+    r = _tmux("capture-pane", "-e", "-p", "-t", TMUX_SESSION)
+    return _prompt_input(r.stdout or "") if r.returncode == 0 else None
+
+
+def _type_rc_command() -> bool:
+    """Type /remote-control into the session, only into an empty input box. True if it was submitted."""
+    if _read_prompt_input() != "":
+        return False
+    _tmux("send-keys", "-t", TMUX_SESSION, "-l", RC_COMMAND)
+    time.sleep(0.7)
+    if _read_prompt_input() != RC_COMMAND:  # somebody typed at the same moment: do not submit their text
+        _log("remote control: input box changed while typing - not submitting")
+        return False
+    _tmux("send-keys", "-t", TMUX_SESSION, "Enter")
+    return True
+
+
+class RemoteControlWatchdog:
+    """Notices a session without a Remote Control connection and turns it on."""
+
+    def __init__(self, input_lock: asyncio.Lock, notify) -> None:
+        self.input_lock = input_lock  # shared with the relay: both type into the same input box
+        self.notify = notify          # async callable(text) -> bool, posts to the sijba channel
+        self.session: tuple | None = None
+        self._reset()
+
+    def _reset(self) -> None:
+        self.state = ""
+        self.next_try = 0.0
+        self.attempts = 0
+        self.warned = False
+
+    def _set_state(self, state: str) -> None:
+        if state != self.state:
+            self.state = state
+            _log(f"remote control: {state}")
+
+    async def _warn(self, text: str) -> None:
+        if not self.warned:
+            self.warned = await self.notify(text)
+
+    async def check(self, meta: dict) -> None:
+        now = time.monotonic()
+        session = (meta.get("pid"), meta["sessionId"])
+        if session != self.session:
+            self.session = session
+            self._reset()
+        if _rc_connected(meta):
+            if self.warned:
+                await self.notify(f"✅ Remote Control is on again for '{PROJECT_NAME}'.")
+            if self.state != "connected":
+                self._reset()
+                self._set_state("connected")
+            return
+        if self.state in ("", "connected"):
+            self._set_state("not connected")
+            self.next_try = now + RC_GRACE_SEC  # it may still be starting or reconnecting by itself
+            return
+        if now < self.next_try:
+            return
+        if self.attempts >= RC_WARN_AFTER:
+            await self._warn(f"⚠️ Remote Control is off for '{PROJECT_NAME}' and {self.attempts} attempts to turn it on "
+                             f"failed. I keep trying; look at it with `tmux attach -t {TMUX_SESSION}`.")
+        if meta.get("status") != "idle":
+            self._set_state("not connected, waiting until the session is idle")
+            return
+        if not await asyncio.to_thread(claude_logged_in):
+            self._set_state("not connected, Claude is not logged in")
+            self.next_try = time.monotonic() + RC_RETRY_SEC
+            await self._warn(f"⚠️ Remote Control is off for '{PROJECT_NAME}': Claude is not logged in. Send /login.")
+            return
+        async with self.input_lock:
+            typed = await asyncio.to_thread(_type_rc_command)
+        if not typed:
+            self._set_state("not connected, waiting for an empty input box")
+            return
+        self.attempts += 1
+        self.next_try = time.monotonic() + min(RC_RETRY_SEC * 2 ** (self.attempts - 1), RC_RETRY_MAX_SEC)
+        self._set_state(f"turning it on (attempt {self.attempts})")
 
 
 def _load_rc_config() -> dict:
@@ -831,6 +1090,26 @@ class PluginClient:
         self.server = RemoteControlServer()
         self.mirrors: dict[str, SessionMirror] = {}
         self._hinted_sessions: set[str] = set()  # sessions already told how to show an image
+        self._login = ClaudeLoginSession()
+        self._waiting_login_code: asyncio.Future | None = None
+        self._input_lock = asyncio.Lock()
+        self.rc_watchdog = RemoteControlWatchdog(self._input_lock, self._notify)
+
+    async def _notify(self, text: str) -> bool:
+        if not self.ws:
+            return False
+        await self.post("bot", text)
+        return True
+
+    async def _rc_watch_loop(self) -> None:
+        while not self.shutdown_event.is_set():
+            await asyncio.sleep(3)
+            try:
+                owned = _owned_sessions(self.server.root_pid)
+                if owned:
+                    await self.rc_watchdog.check(owned[0])
+            except Exception as exc:
+                _log(f"remote control watchdog: {exc}")
 
     async def post(self, role: str, text: str, source: str = "plugin", *, parent_id: str | None = None,
                    ephemeral: bool = False) -> None:
@@ -909,6 +1188,14 @@ class PluginClient:
                 elif mtype == "channel_registered":
                     _log(f"channel {msg.get('channel_id')} ok={msg.get('ok')}")
                 elif mtype == "message":
+                    payload = msg.get("payload") or {}
+                    text = _strip_trigger(payload.get("text", ""))
+                    fut = self._waiting_login_code
+                    if fut is not None and text.strip() and not text.lstrip().startswith("/"):
+                        self._waiting_login_code = None
+                        if not fut.done():
+                            fut.set_result((text.strip(), payload.get("envelope_id"), msg.get("channel")))
+                        continue
                     await self._msg_queue.put(msg)
                 elif mtype == "ping":
                     await self.ws.send(json.dumps({"type": "pong"}))
@@ -932,13 +1219,17 @@ class PluginClient:
             self._completed_replies[envelope_id] = reply
             await self._reply(channel_id, envelope_id, reply)
             return True
+        if cmd == "login":
+            await self.login_flow(channel_id, envelope_id)
+            return True
         if cmd == "sessions":
             await self.server.ensure()
             owned = _owned_sessions(self.server.root_pid)
             if not owned:
                 reply = f"No live Remote Control session for '{PROJECT_NAME}' yet (tmux {TMUX_SESSION!r})."
             else:
-                reply = "Live session:\n" + "\n".join(f"- {_session_display(s)} ({s.get('status', '?')})" for s in owned)
+                reply = "Live session:\n" + "\n".join(f"- {_session_display(s)} ({s.get('status', '?')}, "
+                                                       f"remote control {'on' if _rc_connected(s) else 'OFF'})" for s in owned)
             self._completed_replies[envelope_id] = reply
             await self._reply(channel_id, envelope_id, reply)
             return True
@@ -956,12 +1247,82 @@ class PluginClient:
             return True
         if cmd:
             reply = (
-                "Commands: /archive, /pause, /log [n], /sessions."
+                "Commands: /archive, /pause, /log [n], /sessions, /login."
             )
             self._completed_replies[envelope_id] = reply
             await self._reply(channel_id, envelope_id, reply)
             return True
         return False
+
+    async def login_flow(self, channel_id: str, envelope_id: str, quiet_ok: bool = False) -> bool:
+        """Show the Claude OAuth link, wait for the code, restart the session."""
+        if await asyncio.to_thread(claude_logged_in) and not self._login.alive():
+            reply = "✅ Claude is already logged in."
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+            return True
+        if self._waiting_login_code is not None:
+            reply = "🔑 Login already in progress — send the code from the link."
+            if self._login.url:
+                reply += f"\n{self._login.url}"
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+            return False
+        status, info = await asyncio.to_thread(self._login.start)
+        if status == "busy":
+            reply = ("🔑 Another Claude channel is already showing a login link. "
+                     "Finish that login, then send your message again.")
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+            return False
+        if status != "ready" or not info:
+            reply = f"❌ Could not start Claude login: {info or 'unknown error'}"
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+            return False
+        prompt = (
+            "🔑 Claude needs to log in.\n"
+            f"1. Open the link and sign in with your Claude account:\n{info}\n"
+            "2. Send the code shown afterwards here as a message."
+        )
+        await self._reply(channel_id, envelope_id, prompt)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._waiting_login_code = fut
+        try:
+            code, code_env, code_ch = await asyncio.wait_for(fut, timeout=LOGIN_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            self._waiting_login_code = None
+            self._login.close()
+            reply = "⏱ Login cancelled (no code)."
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+            return False
+        self._waiting_login_code = None
+        if code_env:
+            self._completed_replies[str(code_env)] = ""
+            await self._reply(code_ch or channel_id, str(code_env), "")
+        ok, detail = await asyncio.to_thread(self._login.submit_code, code)
+        if not ok:
+            reply = "❌ Login failed. Send /login for a new link."
+            if detail:
+                reply += f"\n```\n{detail}\n```"
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+            return False
+        _log("login: logged in, restarting remote-control session")
+        if _tmux_has_session():
+            _tmux("kill-session", "-t", TMUX_SESSION)
+            await asyncio.sleep(1)
+        try:
+            await self.server.ensure()
+        except Exception as exc:
+            _log(f"login: session restart failed: {exc}")
+        if not quiet_ok:
+            reply = "✅ Claude is logged in."
+            self._completed_replies[envelope_id] = reply
+            await self._reply(channel_id, envelope_id, reply)
+        return True
 
     async def handle_message(self, msg: dict) -> None:
         channel_id = msg["channel"]
@@ -994,6 +1355,10 @@ class PluginClient:
             await self._reply(channel_id, envelope_id, "")
             return
 
+        if not await asyncio.to_thread(claude_logged_in):
+            if not await self.login_flow(channel_id, envelope_id, quiet_ok=True):
+                return
+
         fetched = await _fetch_attachments(attachments, WORK_DIR)
         parts = []
         if fetched:
@@ -1019,7 +1384,8 @@ class PluginClient:
 
         target = owned[0]
         name = _session_display(target)
-        ok, detail = await relay_to_session(self._with_hint(name, relay_text))
+        async with self._input_lock:
+            ok, detail = await relay_to_session(self._with_hint(name, relay_text))
         if ok:
             self._hinted_sessions.add(name)
             # In the app/web the answer shows up in this thread by itself (the mirror posts it), and the user's own
@@ -1085,6 +1451,7 @@ class PluginClient:
         await self.server.ensure()
         asyncio.create_task(self.server.watch())
         asyncio.create_task(self._mirror_loop())
+        asyncio.create_task(self._rc_watch_loop())
 
         while not self.shutdown_event.is_set():
             try:

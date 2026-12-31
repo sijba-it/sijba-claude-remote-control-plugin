@@ -55,6 +55,15 @@ On an account that has not enabled Remote Control yet, `claude --remote-control`
 once and waits for a key. The plugin watches the tmux window and answers exactly that question with `y` (nothing
 else on screen is ever answered), so a fresh machine does not sit there without a session.
 
+## Remote Control is kept on
+
+`--remote-control` only connects while Claude Code starts; if that fails (not logged in, no network) the session would
+run on without it. The plugin therefore checks every few seconds whether the session is connected (`bridgeSessionId` in
+`~/.claude/sessions/<pid>.json`). If it is not for 20 s, the plugin types `/remote-control` into the session, only while
+it is idle and its input box is empty, and retries with growing pauses (1 to 15 min). After three failed attempts, or
+if Claude is not logged in, it says so in the channel. `/sessions` shows the current state. Turning Remote Control off
+by hand therefore does not last while the plugin runs.
+
 ## Controller catalog
 
 ```json
