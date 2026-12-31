@@ -55,6 +55,15 @@ On an account that has not enabled Remote Control yet, `claude --remote-control`
 once and waits for a key. The plugin watches the tmux window and answers exactly that question with `y` (nothing
 else on screen is ever answered), so a fresh machine does not sit there without a session.
 
+## Questions of the agent
+
+When Claude asks a question (AskUserQuestion), the channel shows it with numbered options. Answer it there with the next
+message: a number (`2`), with several questions `1a, 2b`, or free text. The plugin closes the dialog in the session
+with Esc and types the answer as a normal prompt. The question comes from a hook (`PreToolUse`,
+passed with `--settings` when the plugin starts the session), because the transcript often gets it only after the
+answer; a session that was started without the hook only gets a hint that Claude is asking. Answering in the Claude app or the terminal works as before, the
+answer then shows up in the channel.
+
 ## Remote Control is kept on
 
 `--remote-control` only connects while Claude Code starts; if that fails (not logged in, no network) the session would

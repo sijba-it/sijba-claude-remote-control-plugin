@@ -74,6 +74,18 @@ _LOG_BUFFER: collections.deque[str] = collections.deque(maxlen=200)
 _AGENT_ENV_STRIP = ("SIJBA_TOKEN", "SIJBA_URL", "REGISTRY_FILE")
 
 
+# Claude Code often writes a question into the transcript only after it was answered. So the session is started with a
+# hook that stores the call of the question tool in this file the moment it is made.
+QUESTION_FILE = Path.home() / ".claude" / f".sijba-question-{re.sub(r'[^A-Za-z0-9._-]', '_', PROJECT_NAME)}.json"
+UNKNOWN_QUESTION_SEC = 6  # Claude waits for input, but nobody told us the question (session started without the hook)
+
+
+def _hook_settings() -> str:
+    tmp, dst = shlex.quote(f"{QUESTION_FILE}.tmp"), shlex.quote(str(QUESTION_FILE))
+    hook = {"type": "command", "command": f"umask 077; cat > {tmp} && mv {tmp} {dst}"}
+    return json.dumps({"hooks": {"PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [hook]}]}})
+
+
 def _agent_env() -> dict:
     return {k: v for k, v in os.environ.items() if k not in _AGENT_ENV_STRIP}
 
@@ -545,7 +557,8 @@ class RemoteControlServer:
         await self._spawn()
 
     async def _spawn(self) -> None:
-        argv = [CLAUDE_CMD, "--remote-control", PROJECT_NAME, "--name", PROJECT_NAME, "--permission-mode", "auto"]
+        argv = [CLAUDE_CMD, "--remote-control", PROJECT_NAME, "--name", PROJECT_NAME, "--permission-mode", "auto",
+                "--settings", _hook_settings()]
         inner = " ".join(shlex.quote(a) for a in argv)
         last = _load_rc_config().get("session_id")
         if last and _jsonl_path(str(last)).exists():
@@ -675,7 +688,7 @@ def _assistant_text_blocks(d: dict) -> list[str]:
     return [b.get("text", "") for b in content if b.get("type") == "text" and b.get("text")]
 
 
-_QUIET_TOOLS = {"ToolSearch"}  # housekeeping, nothing the user needs to see
+_QUIET_TOOLS = {"ToolSearch", "AskUserQuestion"}  # housekeeping, nothing the user needs to see
 
 
 def _tool_note(name: str, inp: dict, todos: dict) -> str | None:
@@ -725,6 +738,105 @@ def _assistant_progress(d: dict, todos: dict) -> list[str]:
         notes.append("thinking…")  # the transcript holds no thinking text, only that Claude thought
     return notes
 
+# ---- questions of the agent: shown as a normal chat message, answered by the user's next message ----
+
+def _norm_questions(raw) -> list[dict]:
+    """The questions of a question tool call as [{"q", "multi", "options": [[label, description], ...]}]."""
+    out = []
+    for q in raw if isinstance(raw, list) else []:
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("prompt") or q.get("question") or "").strip()
+        options = [[str(o.get("label") or o.get("id") or "").strip(), str(o.get("description") or "").strip()]
+                   for o in q.get("options") or [] if isinstance(o, dict)]
+        if text:
+            out.append({"q": text, "multi": bool(q.get("allowMultiple") or q.get("multiSelect")), "options": options[:26]})
+    return out
+
+
+def _format_questions(questions: list[dict]) -> str:
+    several = len(questions) > 1
+    blocks = []
+    for n, q in enumerate(questions, 1):
+        lines = [f"❓ **{f'{n}. ' if several else ''}{q['q']}**" + (" (several possible)" if q["multi"] else "")]
+        for i, (label, desc) in enumerate(q["options"]):
+            key = f"**{n}{chr(97 + i)}**" if several else f"**{i + 1}**"
+            lines.append(f"- {key} {label}" + (f" – {desc}" if desc and desc != label else ""))
+        blocks.append("\n".join(lines))
+    if any(q["options"] for q in questions):
+        blocks.append("_Reply with " + ("e.g. `1a, 2b`" if several else "the number") + " or in your own words._")
+    return "\n\n".join(blocks)
+
+
+def _picked_options(questions: list[dict], text: str) -> list[str] | None:
+    """The labels a short reply like "2" or "1a, 2bc" stands for, one entry per question; None if it is free text."""
+    text = text.strip().lower().rstrip(".)")
+    picks: dict[int, list[int]] = {}
+    if len(questions) == 1:
+        if not re.fullmatch(r"\d+(?:[\s,;+]+\d+)*", text):
+            return None
+        picks[0] = [int(n) - 1 for n in re.findall(r"\d+", text)]
+    else:
+        if not re.fullmatch(r"\d+\s?[a-z]+(?:[\s,;+]+\d+\s?[a-z]+)*", text):
+            return None
+        for n, letters in re.findall(r"(\d+)\s?([a-z]+)", text):
+            picks.setdefault(int(n) - 1, []).extend(ord(c) - 97 for c in letters)
+    out = ["(not answered)"] * len(questions)
+    for n, chosen in picks.items():
+        if not 0 <= n < len(questions) or (len(chosen) > 1 and not questions[n]["multi"]):
+            return None
+        options = questions[n]["options"]
+        if any(not 0 <= c < len(options) for c in chosen):
+            return None
+        out[n] = ", ".join(options[c][0] for c in chosen)
+    return out
+
+
+def _answer_prompt(questions: list[dict], text: str) -> str:
+    """What the agent gets to read when the user replied `text` to its questions."""
+    picked = _picked_options(questions, text)
+    if picked is None:
+        asked = " / ".join(q["q"] for q in questions)
+        return f"{text}\n\n(This is my reply to the question you asked me: {asked} - do not ask it again.)"
+    lines = "\n".join(f"- {q['q']} → {a}" for q, a in zip(questions, picked))
+    return (f"You asked me with your question tool, here are my answers:\n{lines}\n\n"
+            "The questions are settled, do not ask them again. Continue with what comes after them and do not repeat "
+            "finished steps.")
+
+
+def _waits_for_answer(meta: dict) -> bool:
+    return meta.get("status") == "waiting" and meta.get("waitingFor") == "input needed"
+
+
+def _asked_questions(d: dict) -> tuple[str, list[dict]] | None:
+    """(tool_use id, questions) if this transcript line is Claude asking the user something (AskUserQuestion)."""
+    content = (d.get("message") or {}).get("content")
+    if d.get("type") == "assistant" and isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                questions = _norm_questions((b.get("input") or {}).get("questions"))
+                if questions:
+                    return str(b.get("id")), questions
+    return None
+
+
+def _has_result_for(d: dict, tool_use_id: str) -> bool:
+    content = (d.get("message") or {}).get("content")
+    return d.get("type") == "user" and isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") == tool_use_id for b in content)
+
+
+def _hooked_question(session_id: str) -> tuple[str, list[dict]] | None:
+    """The last question the hook stored, if it belongs to this session."""
+    try:
+        d = json.loads(QUESTION_FILE.read_text())
+        questions = _norm_questions((d.get("tool_input") or {}).get("questions"))
+        if d.get("session_id") == session_id and d.get("tool_use_id") and questions:
+            return str(d["tool_use_id"]), questions
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
 
 class SessionMirror:
     """Tails one session's jsonl from the current EOF — no history replay."""
@@ -746,6 +858,31 @@ class SessionMirror:
         self.turn_model: str | None = None
         self.last_served: str | None = None
         self.warnings: list[str] = []
+        self.question: tuple[str, list[dict]] | None = self._open_question()  # Claude waits for this answer
+        self.asked_ids = {self.question[0]} if self.question else set()  # questions already posted
+        hooked = _hooked_question(self.session_id)
+        if hooked:
+            self.asked_ids.add(hooked[0])
+        self.waiting_since = 0.0
+        self.waiting_told = False
+
+    def _open_question(self) -> tuple[str, list[dict]] | None:
+        """A question that was already open when the plugin started (it was posted back then)."""
+        found = _hooked_question(self.session_id)
+        if self.offset:
+            with open(self.path, "rb") as f:
+                f.seek(max(0, self.offset - 1_000_000))
+                for raw in f.read().splitlines():
+                    if b"AskUserQuestion" not in raw and not (found and found[0].encode() in raw):
+                        continue
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if found and _has_result_for(d, found[0]):
+                        found = None
+                    found = _asked_questions(d) or found
+        return found
 
     def _fmt(self, text: str) -> str:
         if self.multi:
@@ -793,6 +930,14 @@ class SessionMirror:
         self.turn_model = model
 
     async def _handle_line(self, d: dict) -> None:
+        if self.question and _has_result_for(d, self.question[0]):
+            self.question = None
+            result = d.get("toolUseResult")
+            answers = result.get("answers") if isinstance(result, dict) else None
+            if isinstance(answers, dict) and answers:  # answered in the Claude app or the terminal
+                await self.client.post("user", self._fmt("📱 " + "\n".join(f"{q} → {a}" for q, a in answers.items())),
+                                       source="phone")
+            return
         user = _user_text_from_event(d)
         if user:
             await self._post_user(user)
@@ -823,6 +968,11 @@ class SessionMirror:
             if texts:
                 self.last_text_at = time.monotonic()
 
+        asked = _asked_questions(d)
+        if asked:
+            await self._ask(asked)
+            return
+
         msg = d.get("message") or {}
         if d.get("type") == "assistant" and msg.get("stop_reason") == "end_turn":
             note = ""
@@ -831,7 +981,30 @@ class SessionMirror:
             await self._flush_bot(note)
             self.bubble, self.bubble_lines = "", []
 
+    async def _ask(self, asked: tuple[str, list[dict]]) -> None:
+        if asked[0] in self.asked_ids:
+            return
+        self.asked_ids.add(asked[0])
+        self.question = asked
+        await self._flush_bot(_format_questions(asked[1]))
+
+    async def _check_waiting(self) -> None:
+        """Claude waits for an answer: post the question (hook), or at least say that there is one."""
+        hooked = _hooked_question(self.session_id)
+        if hooked:
+            await self._ask(hooked)
+        if not _waits_for_answer(self.meta):
+            self.waiting_since, self.waiting_told = 0.0, False
+        elif not self.waiting_since:
+            self.waiting_since = time.monotonic()
+        elif (not self.question and not self.waiting_told
+              and time.monotonic() - self.waiting_since >= UNKNOWN_QUESTION_SEC):
+            self.waiting_told = True
+            await self._flush_bot("❓ Claude asks something in the session, its text is not available here. Look at it in "
+                                  "the Claude app, or reply here in your own words.")
+
     async def poll(self) -> None:
+        await self._check_waiting()
         if not self.path.exists():
             return
         size = self.path.stat().st_size
@@ -878,12 +1051,27 @@ def _norm(text: str) -> str:
 _RELAYED: collections.deque[tuple[float, str]] = collections.deque(maxlen=50)
 
 
+_PASTED_TAG_RE = re.compile(r"</?pasted_content\b[^>]*>")  # Claude Code wraps a pasted text of several lines in it
+
+
 def _was_relayed(text: str) -> bool:
     now = time.time()
+    text = _PASTED_TAG_RE.sub("", text)
     want = _norm(text)
     for ts, sent in list(_RELAYED):
         if now - ts < 6 * 3600 and sent == want:
             _RELAYED.remove((ts, sent))
+            return True
+    return False
+
+
+def _close_question_dialog() -> bool:
+    """Esc on Claude's question dialog; True once the normal, empty input box is back. The answer is then typed as a
+    normal prompt, which does not depend on how the dialog looks."""
+    _tmux("send-keys", "-t", TMUX_SESSION, "Escape")
+    for _ in range(15):
+        time.sleep(0.3)
+        if _read_prompt_input() == "":
             return True
     return False
 
@@ -1385,7 +1573,18 @@ class PluginClient:
         target = owned[0]
         name = _session_display(target)
         async with self._input_lock:
-            ok, detail = await relay_to_session(self._with_hint(name, relay_text))
+            mirror = self.mirrors.get(target["sessionId"])
+            question = mirror.question if mirror else None
+            waiting = any(s["sessionId"] == target["sessionId"] and _waits_for_answer(s)
+                          for s in _owned_sessions(self.server.root_pid))
+            ok, detail = True, ""
+            if waiting:  # typing into the open dialog would pick one of its options
+                ok = await asyncio.to_thread(_close_question_dialog)
+                detail = f"Claude's question dialog did not close, look at it with `tmux attach -t {TMUX_SESSION}`"
+                if question:
+                    relay_text = _answer_prompt(question[1], relay_text)
+            if ok:
+                ok, detail = await relay_to_session(self._with_hint(name, relay_text))
         if ok:
             self._hinted_sessions.add(name)
             # In the app/web the answer shows up in this thread by itself (the mirror posts it), and the user's own
