@@ -1,0 +1,7 @@
+{
+  "session": {
+    "store": "claude-code",
+    "file": ".sijba-remote-control.json",
+    "transcript": "~/.claude/projects/{dir}/{id}.jsonl"
+  }
+}
